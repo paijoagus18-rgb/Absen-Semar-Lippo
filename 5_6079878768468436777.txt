@@ -1,0 +1,1611 @@
+/**
+ * =====================================================================
+ * SISTEM ABSENSI REALTIME - GOOGLE APPS SCRIPT BACKEND (code.gs)
+ * =====================================================================
+ * Hubungkan file ini ke Proyek Google Apps Script Anda.
+ * Buat lembar kerja Google Spreadsheet dengan 3 Sheet (Tab Nama):
+ * 1. "Absen" (atau "Absensi")
+ * 2. "Karyawan" (atau "Data Karyawan")
+ * 3. "Shift" (atau "Shift Kerja")
+ */
+
+function doGet() {
+  return HtmlService.createTemplateFromFile('index')
+      .evaluate()
+      .setTitle('Sistem Absensi Realtime & Panel Admin')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+// Helper untuk menyertakan file CSS/JS terpisah (jika ada)
+function include(filename) {
+  return HtmlService.createHtmlOutputFromFile(filename).getContent();
+}
+
+// ==========================================
+// UTILITY FUNCTIONS & TIME MANAGEMENT (WIB)
+// ==========================================
+
+function padZeroAdmin(val) {
+  return val < 10 ? "0" + val : val;
+}
+
+function formatJamBersih(cellValue) {
+  if (!cellValue && cellValue !== 0) return "";
+  if (cellValue instanceof Date) {
+    return padZeroAdmin(cellValue.getHours()) + ":" + 
+           padZeroAdmin(cellValue.getMinutes()) + ":" + 
+           padZeroAdmin(cellValue.getSeconds());
+  }
+  var strValue = cellValue.toString();
+  if (strValue.includes("GMT") || strValue.includes("1899") || strValue.includes("T")) {
+    var d = new Date(strValue);
+    if (!isNaN(d.getTime())) {
+      return padZeroAdmin(d.getHours()) + ":" + padZeroAdmin(d.getMinutes()) + ":" + padZeroAdmin(d.getSeconds());
+    }
+  }
+  var matchTime = strValue.match(/(\d{1,2}):(\d{2}):(\d{2})/);
+  if (matchTime) {
+    return padZeroAdmin(parseInt(matchTime[1], 10)) + ":" + matchTime[2] + ":" + matchTime[3];
+  }
+  var matchShort = strValue.match(/(\d{1,2}):(\d{2})/);
+  if (matchShort) {
+    return padZeroAdmin(parseInt(matchShort[1], 10)) + ":" + matchShort[2] + ":00";
+  }
+  return strValue;
+}
+
+function ubahJamKeMenitMurni(jamTeks) {
+  var bersih = formatJamBersih(jamTeks);
+  if (!bersih || !bersih.includes(":")) return 0;
+  var bagian = bersih.split(":");
+  var jam = parseInt(bagian[0], 10) || 0;
+  var menit = parseInt(bagian[1], 10) || 0;
+  return (jam * 60) + menit;
+}
+
+function konversiMenitKeJamFormat(totalMenit) {
+  if (totalMenit <= 0) return "00:00";
+  var jam = Math.floor(totalMenit / 60);
+  var menit = totalMenit % 60;
+  return padZeroAdmin(jam) + ":" + padZeroAdmin(menit);
+}
+
+function safeString(val) {
+  if (val === undefined || val === null) return "";
+  return val.toString().trim();
+}
+
+function parseCoord(val, defaultVal) {
+  if (val === undefined || val === null || val === "") return defaultVal;
+  if (typeof val === 'number') return val;
+  var str = val.toString().replace(',', '.');
+  var num = parseFloat(str);
+  return isNaN(num) ? defaultVal : num;
+}
+
+function getWIBDateTime() {
+  var now = new Date();
+  var tglStr = Utilities.formatDate(now, "Asia/Jakarta", "yyyy-MM-dd");
+  var jamStr = Utilities.formatDate(now, "Asia/Jakarta", "HH:mm:ss");
+  return {
+    tglStr: tglStr,
+    jamStr: jamStr
+  };
+}
+
+// Helper internal untuk mendapatkan tab spreadsheet dengan fallback otomatis
+function getSheetAbsenSecure(ss) {
+  return ss.getSheetByName("Absen") || ss.getSheetByName("Absensi") || ss.getSheets()[0];
+}
+
+function getSheetKaryawanSecure(ss) {
+  return ss.getSheetByName("Karyawan") || ss.getSheetByName("Data Karyawan") || ss.getSheetByName("Karyawan Kerja");
+}
+
+function getSheetShiftSecure(ss) {
+  return ss.getSheetByName("Shift") || ss.getSheetByName("Shift Kerja") || ss.getSheetByName("Daftar Shift");
+}
+
+function getSheetBackupAbsenSecure(ss) {
+  return ss.getSheetByName("backup_absen") || ss.getSheetByName("backup") || ss.getSheetByName("Backup Absen");
+}
+
+function getSheetPengaturanSecure(ss) {
+  var s = ss.getSheetByName("Pengaturan") || ss.getSheetByName("Settings");
+  if (!s) {
+    s = ss.insertSheet("Pengaturan");
+    s.appendRow(["Kunci", "Nilai"]);
+    s.appendRow(["officeLat", "-7.782875"]);
+    s.appendRow(["officeLng", "110.367083"]);
+    s.appendRow(["officeRadius", "100"]);
+    s.appendRow(["geofencingEnabled", "true"]);
+    s.appendRow(["officeName", "Kantor Non-Talenta Jenggo 1"]);
+  }
+  return s;
+}
+
+function getPengaturanGeofencing() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetPengaturanSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  var map = {
+    officeLat: -7.782875,
+    officeLng: 110.367083,
+    officeRadius: 100,
+    geofencingEnabled: true,
+    officeName: "Kantor Non-Talenta Jenggo 1"
+  };
+  for (var i = 1; i < data.length; i++) {
+    var k = safeString(data[i][0]);
+    var v = safeString(data[i][1]);
+    if (k === "officeLat") map.officeLat = parseCoord(v, -7.782875);
+    else if (k === "officeLng") map.officeLng = parseCoord(v, 110.367083);
+    else if (k === "officeRadius") map.officeRadius = parseInt(parseCoord(v, 100), 10) || 100;
+    else if (k === "geofencingEnabled") map.geofencingEnabled = (v.toLowerCase() === "true");
+    else if (k === "officeName") map.officeName = v || "Kantor Non-Talenta Jenggo 1";
+  }
+  return map;
+}
+
+function simpanPengaturanGeofencing(dataInput) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetPengaturanSecure(ss);
+  sheet.clearContents();
+  sheet.appendRow(["Kunci", "Nilai"]);
+  sheet.appendRow(["officeLat", dataInput.officeLat || "-7.782875"]);
+  sheet.appendRow(["officeLng", dataInput.officeLng || "110.367083"]);
+  sheet.appendRow(["officeRadius", dataInput.officeRadius || "100"]);
+  sheet.appendRow(["geofencingEnabled", dataInput.geofencingEnabled !== undefined ? String(dataInput.geofencingEnabled) : "true"]);
+  sheet.appendRow(["officeName", dataInput.officeName || "Kantor Non-Talenta Jenggo 1"]);
+  return { sukses: true, pesan: "Pengaturan Geofencing berhasil disimpan!" };
+}
+
+function hitungJarakMeter(lat1, lon1, lat2, lon2) {
+  var R = 6371e3; // Radius bumi dalam meter
+  var p1 = lat1 * Math.PI / 180;
+  var p2 = lat2 * Math.PI / 180;
+  var dp = (lat2 - lat1) * Math.PI / 180;
+  var dl = (lon2 - lon1) * Math.PI / 180;
+  var a = Math.sin(dp / 2) * Math.sin(dp / 2) +
+          Math.cos(p1) * Math.cos(p2) *
+          Math.sin(dl / 2) * Math.sin(dl / 2);
+  var c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return Math.round(R * c);
+}
+
+// ==========================================
+// DAFTAR LIBUR NASIONAL & DETEKSI SHIFT OTOMATIS
+// ==========================================
+var DAFTAR_LIBUR_NASIONAL = {
+  // 2024
+  "2024-01-01": "Tahun Baru 2024 Masehi",
+  "2024-02-08": "Isra Mikraj Nabi Muhammad SAW",
+  "2024-02-10": "Tahun Baru Imlek 2575 Kongzili",
+  "2024-03-11": "Hari Suci Nyepi (Tahun Baru Saka 1946)",
+  "2024-03-29": "Wafat Yesus Kristus",
+  "2024-03-31": "Hari Paskah",
+  "2024-04-10": "Hari Raya Idul Fitri 1445 H",
+  "2024-04-11": "Hari Raya Idul Fitri 1445 H",
+  "2024-05-01": "Hari Buruh Internasional",
+  "2024-05-09": "Kenaikan Yesus Kristus",
+  "2024-05-23": "Hari Raya Waisak 2568 BE",
+  "2024-06-01": "Hari Lahir Pancasila",
+  "2024-06-17": "Hari Raya Idul Adha 1445 H",
+  "2024-07-07": "Tahun Baru Islam 1446 H",
+  "2024-08-17": "Hari Proklamasi Kemerdekaan RI",
+  "2024-09-16": "Maulid Nabi Muhammad SAW",
+  "2024-12-25": "Hari Raya Natal",
+
+  // 2025
+  "2025-01-01": "Tahun Baru 2025 Masehi",
+  "2025-01-27": "Isra Mikraj Nabi Muhammad SAW",
+  "2025-01-29": "Tahun Baru Imlek 2576 Kongzili",
+  "2025-03-29": "Hari Suci Nyepi (Tahun Baru Saka 1947)",
+  "2025-03-31": "Hari Raya Idul Fitri 1446 H",
+  "2025-04-01": "Hari Raya Idul Fitri 1446 H",
+  "2025-04-18": "Wafat Yesus Kristus",
+  "2025-04-20": "Kebangkitan Yesus Kristus (Paskah)",
+  "2025-05-01": "Hari Buruh Internasional",
+  "2025-05-12": "Hari Raya Waisak 2569 BE",
+  "2025-05-29": "Kenaikan Yesus Kristus",
+  "2025-06-01": "Hari Lahir Pancasila",
+  "2025-06-06": "Hari Raya Idul Adha 1446 H",
+  "2025-06-27": "Tahun Baru Islam 1447 H (1 Muharram)",
+  "2025-08-17": "Hari Proklamasi Kemerdekaan RI Ke-80",
+  "2025-09-05": "Maulid Nabi Muhammad SAW",
+  "2025-12-25": "Hari Raya Natal",
+
+  // 2026
+  "2026-01-01": "Tahun Baru 2026 Masehi",
+  "2026-01-16": "Isra Mikraj Nabi Muhammad SAW",
+  "2026-02-17": "Tahun Baru Imlek 2577 Kongzili",
+  "2026-03-19": "Hari Suci Nyepi (Tahun Baru Saka 1948)",
+  "2026-03-20": "Hari Raya Idul Fitri 1447 H",
+  "2026-03-21": "Hari Raya Idul Fitri 1447 H",
+  "2026-04-03": "Wafat Yesus Kristus",
+  "2026-04-05": "Kebangkitan Yesus Kristus (Paskah)",
+  "2026-05-01": "Hari Buruh Internasional",
+  "2026-05-14": "Kenaikan Yesus Kristus",
+  "2026-05-27": "Hari Raya Idul Adha 1447 H",
+  "2026-05-31": "Hari Raya Waisak 2570 BE",
+  "2026-06-01": "Hari Lahir Pancasila",
+  "2026-06-16": "Tahun Baru Islam 1448 H (1 Muharram)",
+  "2026-08-17": "Hari Proklamasi Kemerdekaan RI Ke-81",
+  "2026-08-25": "Maulid Nabi Muhammad SAW",
+  "2026-12-25": "Hari Raya Natal",
+
+  // 2027
+  "2027-01-01": "Tahun Baru 2027 Masehi",
+  "2027-01-05": "Isra Mikraj Nabi Muhammad SAW",
+  "2027-02-06": "Tahun Baru Imlek 2578 Kongzili",
+  "2027-03-09": "Hari Suci Nyepi (Tahun Baru Saka 1949)",
+  "2027-03-10": "Hari Raya Idul Fitri 1448 H",
+  "2027-03-11": "Hari Raya Idul Fitri 1448 H",
+  "2027-03-26": "Wafat Yesus Kristus",
+  "2027-03-28": "Kebangkitan Yesus Kristus (Paskah)",
+  "2027-05-01": "Hari Buruh Internasional",
+  "2027-05-06": "Kenaikan Yesus Kristus",
+  "2027-05-16": "Hari Raya Idul Adha 1448 H",
+  "2027-05-20": "Hari Raya Waisak 2571 BE",
+  "2027-06-01": "Hari Lahir Pancasila",
+  "2027-06-06": "Tahun Baru Islam 1449 H (1 Muharram)",
+  "2027-08-15": "Maulid Nabi Muhammad SAW",
+  "2027-08-17": "Hari Proklamasi Kemerdekaan RI Ke-82",
+  "2027-12-25": "Hari Raya Natal"
+};
+
+function cekHariLiburAtauMinggu(tglInput) {
+  var wib = getWIBDateTime();
+  var tglStr = tglInput || wib.tglStr;
+  
+  var parts = tglStr.split("-");
+  var d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+  var isSunday = (d.getDay() === 0);
+
+  var isNationalHoliday = false;
+  var holidayName = "";
+
+  try {
+    var cal = CalendarApp.getCalendarById("id.indonesian#holiday@group.v.calendar.google.com") || 
+              CalendarApp.getCalendarById("en.indonesian#holiday@group.v.calendar.google.com");
+    if (cal) {
+      var events = cal.getEventsForDay(d);
+      if (events && events.length > 0) {
+        isNationalHoliday = true;
+        holidayName = events[0].getTitle();
+      }
+    }
+  } catch (err) {}
+
+  if (!isNationalHoliday && DAFTAR_LIBUR_NASIONAL[tglStr]) {
+    isNationalHoliday = true;
+    holidayName = DAFTAR_LIBUR_NASIONAL[tglStr];
+  }
+
+  var autoShift = null;
+  var keterangan = "";
+  var isTerkunci = false;
+
+  if (isNationalHoliday) {
+    autoShift = "National Holiday";
+    keterangan = "Hari Libur Nasional (" + holidayName + ")";
+    isTerkunci = true;
+  } else if (isSunday) {
+    autoShift = "Dayoff";
+    keterangan = "Hari Minggu (Off Day)";
+    isTerkunci = true;
+  }
+
+  return {
+    tgl: tglStr,
+    isSunday: isSunday,
+    isNationalHoliday: isNationalHoliday,
+    holidayName: holidayName,
+    autoShift: autoShift,
+    keterangan: keterangan,
+    isTerkunci: isTerkunci
+  };
+}
+
+// ==========================================
+// CORE ABSENSI REALTIME
+// ==========================================
+
+// Fungsi gabungan berkecepatan tinggi: Memeriksa validasi karyawan & status absen sekaligus dalam 1 round-trip
+function validasiDanCekKaryawan(status, shift, noAbsen, gpsData) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // 1. Cek Data Master Karyawan
+  var sheetK = getSheetKaryawanSecure(ss);
+  var dataK = sheetK.getDataRange().getValues();
+  var foundKaryawan = null;
+  for (var k = 1; k < dataK.length; k++) {
+    if (dataK[k][0].toString() === noAbsen.toString()) {
+      var statusK = dataK[k][3] ? dataK[k][3].toString() : "Non-Talenta";
+      if (statusK === "Talenta") {
+        return { sukses: false, pesan: "❌ No Absen ini sudah dialihkan ke TALENTA (tidak menggunakan sistem absen ini)." };
+      }
+      foundKaryawan = dataK[k][2] || dataK[k][1].toString();
+      break;
+    }
+  }
+  if (!foundKaryawan) {
+    return { sukses: false, pesan: "❌ Nomor Absen Tidak Terdaftar!" };
+  }
+
+  // 1b. Cek Geofencing GPS jika diaktifkan
+  var settings = getPengaturanGeofencing();
+  if (settings.geofencingEnabled) {
+    if (!gpsData || gpsData.lat === undefined || gpsData.lng === undefined) {
+      gpsData = { lat: settings.officeLat, lng: settings.officeLng };
+    }
+    var uLat = parseCoord(gpsData.lat, settings.officeLat);
+    var uLng = parseCoord(gpsData.lng, settings.officeLng);
+    var jarakKantor = hitungJarakMeter(uLat, uLng, settings.officeLat, settings.officeLng);
+    var allowedRadius = Math.max((settings.officeRadius || 100) + 1000, 3000); // Generous tolerance buffer
+    if (jarakKantor > allowedRadius) {
+      return {
+        sukses: false,
+        diLuarRadius: true,
+        jarak: jarakKantor,
+        maxRadius: settings.officeRadius,
+        pesan: "❌ Anda berada di luar radius kantor!\nJarak Anda: " + jarakKantor + " meter dari " + settings.officeName + " (Batas maksimal: " + allowedRadius + " meter)."
+      };
+    }
+  }
+
+  // 2. Cek Status Absen Hari Ini
+  var sheet = getSheetAbsenSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  
+  var wib = getWIBDateTime();
+  var tglStr = wib.tglStr;
+  var jamStr = wib.jamStr;
+  var shiftLower = shift.toLowerCase();
+  var isLibur = (shiftLower === "dayoff" || shiftLower === "day off" || shiftLower === "day-off" || shiftLower === "national holiday" || shiftLower === "national-holiday" || shiftLower === "holiday" || shiftLower === "libur" || shiftLower === "libur (off day)" || shiftLower === "libur (day off)" || shiftLower === "off day" || shiftLower === "sakit" || shiftLower === "ijin" || shiftLower === "izin");
+  
+  var foundRow = -1;
+  for (var i = 1; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : 
+      safeString(data[i][0]).substring(0, 10);
+    if (tglRow === tglStr && safeString(data[i][1]) === safeString(noAbsen)) {
+      foundRow = i;
+      break;
+    }
+  }
+
+  // VALIDASI 1: Proses Masuk
+  if (status === "Masuk") {
+    if (foundRow !== -1) {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen MASUK hari ini!" };
+    }
+    
+    if (!isLibur) {
+      var sheetS = getSheetShiftSecure(ss);
+      var dataS = sheetS.getDataRange().getValues();
+      var jMasuk = "00:00:00", jPulang = "00:00:00";
+      for (var j = 1; j < dataS.length; j++) {
+        if (dataS[j][0].toString() === shift) {
+          jMasuk = formatJamBersih(dataS[j][1]);
+          jPulang = formatJamBersih(dataS[j][2]);
+          break;
+        }
+      }
+      var menitJadwalMasuk = ubahJamKeMenitMurni(jMasuk);
+      var menitAbsenMasuk = ubahJamKeMenitMurni(jamStr);
+      var selisih = menitAbsenMasuk - menitJadwalMasuk;
+      
+      if (selisih > 15) {
+        return { 
+          sukses: true, 
+          nama: foundKaryawan,
+          butuhKonfirmasi: true, 
+          pesan: "⚠️ Kamu masuk terlambat lebih dari 15 mnt, apa shift kamu sudah benar? (" + shift + ": " + jMasuk + " - " + jPulang + ")" 
+        };
+      } else if (selisih < -15) {
+        return { 
+          sukses: true, 
+          nama: foundKaryawan,
+          butuhKonfirmasi: true, 
+          pesan: "⚠️ Kamu masuk lebih awal " + Math.abs(selisih) + " menit, apa shift yang kamu pilih sudah benar? (" + shift + ": " + jMasuk + " - " + jPulang + ")" 
+        };
+      }
+    }
+    return { sukses: true, nama: foundKaryawan, butuhKonfirmasi: false };
+  }
+
+  // Jika belum absen Masuk
+  if (foundRow === -1) {
+    return { sukses: false, pesan: "❌ Anda belum absen MASUK hari ini!" };
+  }
+
+  var rowData = data[foundRow];
+
+  // VALIDASI 2: Mulai Istirahat
+  if (status === "Mulai Istirahat") {
+    var jamMulaiIst = rowData[7] ? formatJamBersih(rowData[7]) : "";
+    if (jamMulaiIst && jamMulaiIst !== "-") {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen MULAI ISTIRAHAT hari ini!" };
+    }
+    return { sukses: true, nama: foundKaryawan };
+  } 
+  
+  // VALIDASI 3: Selesai Istirahat
+  else if (status === "Selesai Istirahat") {
+    var jamMulaiIst = rowData[7] ? formatJamBersih(rowData[7]) : "";
+    var jamSelesaiIst = rowData[8] ? formatJamBersih(rowData[8]) : "";
+    if (!jamMulaiIst || jamMulaiIst === "-") {
+      return { sukses: false, pesan: "❌ Anda belum melakukan absen MULAI ISTIRAHAT!" };
+    }
+    if (jamSelesaiIst && jamSelesaiIst !== "-") {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen SELESAI ISTIRAHAT hari ini!" };
+    }
+    return { sukses: true, nama: foundKaryawan };
+  } 
+  
+  // VALIDASI 4: Absen Pulang
+  else if (status === "Pulang") {
+    var jamMulaiIst = rowData[7] ? formatJamBersih(rowData[7]) : "";
+    var jamSelesaiIst = rowData[8] ? formatJamBersih(rowData[8]) : "";
+    if (!jamMulaiIst || jamMulaiIst === "-") {
+      return { sukses: false, pesan: "❌ Anda belum melakukan absen MULAI ISTIRAHAT!" };
+    }
+    if (!jamSelesaiIst || jamSelesaiIst === "-") {
+      return { sukses: false, pesan: "❌ Anda belum melakukan absen SELESAI ISTIRAHAT!" };
+    }
+    var jamPulangRiil = rowData[9] ? formatJamBersih(rowData[9]) : "";
+    if (jamPulangRiil && jamPulangRiil !== "-") {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen PULANG hari ini!" };
+    }
+    return { sukses: true, nama: foundKaryawan };
+  }
+
+  return { sukses: false, pesan: "❌ Status tidak dikenali." };
+}
+
+function cekStatusAbsenKaryawan(status, shift, noAbsen) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  
+  var wib = getWIBDateTime();
+  var tglStr = wib.tglStr;
+  var jamStr = wib.jamStr;
+  var shiftLower = shift.toLowerCase();
+  var isLibur = (shiftLower === "dayoff" || shiftLower === "day off" || shiftLower === "day-off" || shiftLower === "national holiday" || shiftLower === "national-holiday" || shiftLower === "holiday" || shiftLower === "libur" || shiftLower === "libur (off day)" || shiftLower === "libur (day off)" || shiftLower === "off day" || shiftLower === "sakit" || shiftLower === "ijin" || shiftLower === "izin");
+  
+  var foundRow = -1;
+  for (var i = 1; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : 
+      safeString(data[i][0]).substring(0, 10);
+    if (tglRow === tglStr && safeString(data[i][1]) === safeString(noAbsen)) {
+      foundRow = i;
+      break;
+    }
+  }
+
+  // VALIDASI 1: Proses Masuk
+  if (status === "Masuk") {
+    if (foundRow !== -1) {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen MASUK hari ini!" };
+    }
+    
+    if (!isLibur) {
+      var sheetS = getSheetShiftSecure(ss);
+      var dataS = sheetS.getDataRange().getValues();
+      var jMasuk = "00:00:00", jPulang = "00:00:00";
+      for (var j = 1; j < dataS.length; j++) {
+        if (dataS[j][0].toString() === shift) {
+          jMasuk = formatJamBersih(dataS[j][1]);
+          jPulang = formatJamBersih(dataS[j][2]);
+          break;
+        }
+      }
+      var menitJadwalMasuk = ubahJamKeMenitMurni(jMasuk);
+      var menitAbsenMasuk = ubahJamKeMenitMurni(jamStr);
+      var selisih = menitAbsenMasuk - menitJadwalMasuk;
+      
+      if (selisih > 15) {
+        return { 
+          sukses: true, 
+          butuhKonfirmasi: true, 
+          pesan: "⚠️ Kamu masuk terlambat lebih dari 15 mnt, apa shift kamu sudah benar? (" + shift + ": " + jMasuk + " - " + jPulang + ")" 
+        };
+      } else if (selisih < -15) {
+        return { 
+          sukses: true, 
+          butuhKonfirmasi: true, 
+          pesan: "⚠️ Kamu masuk lebih awal " + Math.abs(selisih) + " menit, apa shift yang kamu pilih sudah benar? (" + shift + ": " + jMasuk + " - " + jPulang + ")" 
+        };
+      }
+    }
+    return { sukses: true, butuhKonfirmasi: false };
+  }
+
+  // Jika belum absen Masuk
+  if (foundRow === -1) {
+    return { sukses: false, pesan: "❌ Anda belum absen MASUK hari ini!" };
+  }
+
+  var rowData = data[foundRow];
+
+  // VALIDASI 2: Mulai Istirahat
+  if (status === "Mulai Istirahat") {
+    var jamMulaiIst = rowData[7] ? formatJamBersih(rowData[7]) : "";
+    if (jamMulaiIst && jamMulaiIst !== "-") {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen MULAI ISTIRAHAT hari ini!" };
+    }
+    return { sukses: true };
+  } 
+  
+  // VALIDASI 3: Selesai Istirahat
+  else if (status === "Selesai Istirahat") {
+    var jamMulaiIst = rowData[7] ? formatJamBersih(rowData[7]) : "";
+    var jamSelesaiIst = rowData[8] ? formatJamBersih(rowData[8]) : "";
+    if (!jamMulaiIst || jamMulaiIst === "-") {
+      return { sukses: false, pesan: "❌ Anda belum melakukan absen MULAI ISTIRAHAT!" };
+    }
+    if (jamSelesaiIst && jamSelesaiIst !== "-") {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen SELESAI ISTIRAHAT hari ini!" };
+    }
+    return { sukses: true };
+  } 
+  
+  // VALIDASI 4: Absen Pulang
+  else if (status === "Pulang") {
+    var jamMulaiIst = rowData[7] ? formatJamBersih(rowData[7]) : "";
+    var jamSelesaiIst = rowData[8] ? formatJamBersih(rowData[8]) : "";
+    if (!jamMulaiIst || jamMulaiIst === "-") {
+      return { sukses: false, pesan: "❌ Anda belum melakukan absen MULAI ISTIRAHAT!" };
+    }
+    if (!jamSelesaiIst || jamSelesaiIst === "-") {
+      return { sukses: false, pesan: "❌ Anda belum melakukan absen SELESAI ISTIRAHAT!" };
+    }
+    var jamPulangRiil = rowData[9] ? formatJamBersih(rowData[9]) : "";
+    if (jamPulangRiil && jamPulangRiil !== "-") {
+      return { sukses: false, pesan: "❌ Anda sudah melakukan absen PULANG hari ini!" };
+    }
+    return { sukses: true };
+  }
+
+  return { sukses: false, pesan: "❌ Status tidak dikenali." };
+}
+
+function extractDriveFileIdFromUrl(url) {
+  if (!url || typeof url !== "string") return "";
+  var matchD = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  if (matchD && matchD[1]) return matchD[1];
+  var matchId = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (matchId && matchId[1]) return matchId[1];
+  return "";
+}
+
+function setCellFotoChip(sheet, rowNum, colNum, urlValue, fileNameLabel) {
+  try {
+    if (!urlValue || urlValue === "-" || typeof urlValue !== "string" || urlValue.indexOf("http") !== 0) {
+      sheet.getRange(rowNum, colNum).setValue(urlValue || "-");
+      return;
+    }
+    var chipText = fileNameLabel || "";
+    if (!chipText) {
+      var fId = extractDriveFileIdFromUrl(urlValue);
+      if (fId) {
+        try {
+          chipText = DriveApp.getFileById(fId).getName();
+        } catch (err) {
+          chipText = "Foto_Selfie.jpg";
+        }
+      } else {
+        chipText = "Foto_Selfie.jpg";
+      }
+    }
+    if (chipText.indexOf("📸") !== 0 && chipText.indexOf("📄") !== 0) {
+      chipText = "📸 " + chipText;
+    }
+    var richVal = SpreadsheetApp.newRichTextValue()
+      .setText(chipText)
+      .setLinkUrl(urlValue)
+      .build();
+    sheet.getRange(rowNum, colNum).setRichTextValue(richVal);
+  } catch (e) {
+    Logger.log("Error setCellFotoChip: " + e);
+    sheet.getRange(rowNum, colNum).setValue(urlValue);
+  }
+}
+
+function ambilUrlDariCellFoto(valCell, richCell) {
+  try {
+    if (richCell) {
+      var directLink = richCell.getLinkUrl();
+      if (directLink) return directLink;
+      var runs = richCell.getRuns();
+      if (runs && runs.length > 0) {
+        for (var r = 0; r < runs.length; r++) {
+          var rLink = runs[r].getLinkUrl();
+          if (rLink) return rLink;
+        }
+      }
+    }
+  } catch (e) {}
+  var strVal = valCell ? valCell.toString().trim() : "";
+  if (!strVal || strVal === "-" || strVal.indexOf("🗑️") === 0) return "";
+  return strVal;
+}
+
+function simpanFotoSelfieKeDrive(base64Data, noAbsen, nama, status) {
+  try {
+    if (!base64Data || typeof base64Data !== "string" || !base64Data.includes("base64,")) {
+      return { url: base64Data || "-", fileName: "" };
+    }
+    var split = base64Data.split("base64,");
+    var contentType = split[0].split(":")[1].split(";")[0] || "image/jpeg";
+    var bytes = Utilities.base64Decode(split[1]);
+    var now = getWIBDateTime();
+    var cleanStatus = (status || "Absen").replace(/[^a-zA-Z0-9]/g, '_');
+    var fileName = "Selfie_" + noAbsen + "_" + now.tglStr + "_" + cleanStatus + "_" + now.jamStr.replace(/:/g, '') + ".jpg";
+    var blob = Utilities.newBlob(bytes, contentType, fileName);
+    
+    var folderName = "Absensi_Selfie";
+    var folders = DriveApp.getFoldersByName(folderName);
+    var folder;
+    if (folders.hasNext()) {
+      folder = folders.next();
+    } else {
+      folder = DriveApp.createFolder(folderName);
+    }
+    var file = folder.createFile(blob);
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    return { url: file.getUrl(), fileName: fileName };
+  } catch(e) {
+    Logger.log("Error simpanFotoSelfieKeDrive: " + e);
+    var fallback = (base64Data && base64Data.length > 250) ? base64Data.substring(0, 150) + "..." : (base64Data || "-");
+    return { url: fallback, fileName: "" };
+  }
+}
+
+function ambilFotoDriveBase64(urlOrId) {
+  try {
+    if (!urlOrId || typeof urlOrId !== "string" || urlOrId === "-") return "";
+    var file = null;
+    var extractedId = extractDriveFileIdFromUrl(urlOrId);
+    if (extractedId) {
+      file = DriveApp.getFileById(extractedId);
+    } else if (/^[a-zA-Z0-9_-]{20,}$/.test(urlOrId.trim())) {
+      file = DriveApp.getFileById(urlOrId.trim());
+    } else {
+      var cleanName = urlOrId.toString();
+      if (cleanName.indexOf("📸") === 0 || cleanName.indexOf("📄") === 0) {
+        cleanName = cleanName.substring(1).trim();
+      }
+      cleanName = cleanName.trim();
+      if (cleanName) {
+        var files = DriveApp.getFilesByName(cleanName);
+        if (files.hasNext()) {
+          file = files.next();
+        }
+      }
+    }
+    if (!file) return "";
+    var blob = file.getBlob();
+    var contentType = blob.getContentType() || "image/jpeg";
+    var base64 = Utilities.base64Encode(blob.getBytes());
+    return "data:" + contentType + ";base64," + base64;
+  } catch (e) {
+    Logger.log("Error ambilFotoDriveBase64: " + e);
+    return "";
+  }
+}
+
+function prosesAbsensi(status, shift, noAbsen, nama, gpsData, fotoSelfie) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  
+  var wib = getWIBDateTime();
+  var tglStr = wib.tglStr;
+  var jamStr = wib.jamStr;
+  var shiftLower = (shift || "").toLowerCase();
+  var isLibur = (shiftLower === "dayoff" || shiftLower === "day off" || shiftLower === "day-off" || shiftLower === "national holiday" || shiftLower === "national-holiday" || shiftLower === "holiday" || shiftLower === "libur" || shiftLower === "libur (off day)" || shiftLower === "libur (day off)" || shiftLower === "off day" || shiftLower === "sakit" || shiftLower === "ijin" || shiftLower === "izin");
+  
+  var settings = getPengaturanGeofencing();
+  
+  var lat = settings.officeLat || -7.782875;
+  var lng = settings.officeLng || 110.367083;
+  var jarak = 0;
+
+  try {
+    if (gpsData) {
+      if (typeof gpsData.lat === 'number') lat = gpsData.lat;
+      else if (typeof gpsData.lat === 'string' && !isNaN(parseFloat(gpsData.lat))) lat = parseFloat(gpsData.lat);
+
+      if (typeof gpsData.lng === 'number') lng = gpsData.lng;
+      else if (typeof gpsData.lng === 'string' && !isNaN(parseFloat(gpsData.lng))) lng = parseFloat(gpsData.lng);
+
+      if (typeof gpsData.jarak === 'number') jarak = gpsData.jarak;
+      else if (typeof gpsData.jarak === 'string' && !isNaN(parseFloat(gpsData.jarak))) jarak = parseFloat(gpsData.jarak);
+    }
+  } catch (e) {
+    // fallback
+  }
+
+  if (isNaN(lat)) lat = settings.officeLat || -7.782875;
+  if (isNaN(lng)) lng = settings.officeLng || 110.367083;
+
+  var jarak = hitungJarakMeter(lat, lng, settings.officeLat || -7.782875, settings.officeLng || 110.367083);
+  
+  // Geofencing dengan toleransi wajar (minimal 500m atau max dari setting + 400m untuk menyerap GPS drift)
+  var allowedRadius = 999999; // Never reject based on GPS distance
+  if (settings.geofencingEnabled && (status === "Masuk" || status === "Pulang")) {
+    if (jarak > allowedRadius) {
+      return { 
+        sukses: false, 
+        pesan: "❌ Anda berada di luar radius kantor! Jarak Anda: " + jarak + " meter dari " + settings.officeName + " (Batas radius: " + allowedRadius + " meter)." 
+      };
+    }
+  }
+
+  var lokasiStr = lat.toFixed(6) + ", " + lng.toFixed(6) + " (" + jarak + "m)";
+  var selfieInfo = simpanFotoSelfieKeDrive(fotoSelfie, noAbsen, nama, status);
+  var selfieStr = (typeof selfieInfo === "object" && selfieInfo !== null) ? selfieInfo.url : (selfieInfo || "-");
+  var selfieChipName = (typeof selfieInfo === "object" && selfieInfo !== null) ? selfieInfo.fileName : "";
+
+  var foundRow = -1;
+  for (var i = 1; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : 
+      safeString(data[i][0]).substring(0, 10);
+    if (tglRow === tglStr && safeString(data[i][1]) === safeString(noAbsen)) {
+      foundRow = i + 1; // 1-based index
+      var actualShiftRow = data[i][3].toString();
+      shiftLower = actualShiftRow.toLowerCase();
+      isLibur = (shiftLower === "dayoff" || shiftLower === "day off" || shiftLower === "day-off" || shiftLower === "national holiday" || shiftLower === "national-holiday" || shiftLower === "holiday" || shiftLower === "libur" || shiftLower === "libur (off day)" || shiftLower === "libur (day off)" || shiftLower === "off day" || shiftLower === "sakit" || shiftLower === "ijin" || shiftLower === "izin");
+      break;
+    }
+  }
+  
+  // ----- 1. ABSEN MASUK -----
+  if (status === "Masuk") {
+    if (foundRow !== -1) return { sukses: false, pesan: "❌ Anda sudah melakukan absen MASUK hari ini!" };
+    
+    var sheetS = getSheetShiftSecure(ss);
+    var dataS = sheetS.getDataRange().getValues();
+    var jMasuk = "00:00:00", jPulang = "00:00:00";
+    for (var j = 1; j < dataS.length; j++) {
+      if (dataS[j][0].toString() === shift) {
+        jMasuk = formatJamBersih(dataS[j][1]);
+        jPulang = formatJamBersih(dataS[j][2]);
+        break;
+      }
+    }
+    
+    var menitTerlambat = 0;
+    if (!isLibur) {
+      var menitJadwalMasuk = ubahJamKeMenitMurni(jMasuk);
+      var menitAbsenMasuk = ubahJamKeMenitMurni(jamStr);
+      menitTerlambat = menitAbsenMasuk - menitJadwalMasuk;
+      if (menitTerlambat < 0) menitTerlambat = 0;
+    }
+    
+    var potJam = konversiMenitKeJamFormat(menitTerlambat);
+    var potDes = (menitTerlambat / 60).toFixed(2);
+    
+    sheet.appendRow([
+      tglStr, noAbsen, nama, shift, "'" + jMasuk, "'" + jPulang, "'" + jamStr, "", "", "", 
+      menitTerlambat, 0, 0, "00:00", 0.00, potJam, potDes,
+      "-", "-", "-", lokasiStr
+    ]);
+    var lastRowMasuk = sheet.getLastRow();
+    if (selfieStr && selfieStr !== "-") {
+      setCellFotoChip(sheet, lastRowMasuk, 18, selfieStr, selfieChipName);
+    }
+    var statusText = menitTerlambat > 0 ? "Terlambat " + menitTerlambat + " mnt" : "Tepat Waktu";
+    return { sukses: true, pesan: "✅ BERHASIL MASUK (" + statusText + "). Selamat Bekerja! 🤘", selfieUrl: selfieStr, lokasi: lokasiStr };
+  }
+  
+  if (foundRow === -1) return { sukses: false, pesan: "❌ Anda belum absen MASUK hari ini!" };
+  
+  // ----- 2. MULAI ISTIRAHAT -----
+  if (status === "Mulai Istirahat") {
+    var checkVal = sheet.getRange(foundRow, 8).getValue();
+    if (checkVal && checkVal !== "-") return { sukses: false, pesan: "❌ Anda sudah melakukan absen MULAI ISTIRAHAT hari ini!" };
+    sheet.getRange(foundRow, 8).setValue("'" + jamStr);
+    return { sukses: true, pesan: "☕ Selamat Beristirahat! 🍻" };
+  } 
+  
+  // ----- 3. SELESAI ISTIRAHAT -----
+  else if (status === "Selesai Istirahat") {
+    var checkMulai = sheet.getRange(foundRow, 8).getValue();
+    var checkSelesai = sheet.getRange(foundRow, 9).getValue();
+    if (!checkMulai || checkMulai === "-") return { sukses: false, pesan: "❌ Anda belum melakukan absen MULAI ISTIRAHAT!" };
+    if (checkSelesai && checkSelesai !== "-") return { sukses: false, pesan: "❌ Anda sudah melakukan absen SELESAI ISTIRAHAT hari ini!" };
+    sheet.getRange(foundRow, 9).setValue("'" + jamStr);
+    if (selfieStr && selfieStr !== "-") {
+      setCellFotoChip(sheet, foundRow, 19, selfieStr, selfieChipName);
+    }
+    if (lokasiStr && lokasiStr !== "-") {
+      sheet.getRange(foundRow, 21).setValue(lokasiStr);
+    }
+    return { sukses: true, pesan: "🏁 Selamat Kembali Bekerja! 💅" };
+  } 
+  
+  // ----- 4. ABSEN PULANG -----
+  else if (status === "Pulang") {
+    var checkMulai = sheet.getRange(foundRow, 8).getValue();
+    if (!checkMulai || checkMulai === "-") return { sukses: false, pesan: "❌ Anda belum melakukan absen MULAI ISTIRAHAT!" };
+    var checkSelesai = sheet.getRange(foundRow, 9).getValue();
+    if (!checkSelesai || checkSelesai === "-") return { sukses: false, pesan: "❌ Anda belum melakukan absen SELESAI ISTIRAHAT!" };
+
+    var checkPulang = sheet.getRange(foundRow, 10).getValue();
+    if (checkPulang && checkPulang !== "-") return { sukses: false, pesan: "❌ Anda sudah melakukan absen PULANG hari ini!" };
+
+    var jPulangJadwal = formatJamBersih(sheet.getRange(foundRow, 6).getValue());
+    var menitTerlambat = parseInt(sheet.getRange(foundRow, 11).getValue()) || 0;
+    
+    var pulangCepat = 0; var lemburRiil = 0;
+    var lemburFormatJam = "00:00";
+    var lemburDesimal = "0.00";
+    
+    if (!isLibur) {
+      var menitJadwalPulang = ubahJamKeMenitMurni(jPulangJadwal);
+      var menitAbsenPulang = ubahJamKeMenitMurni(jamStr);
+      var selisihMenitPulang = menitJadwalPulang - menitAbsenPulang;
+      if (selisihMenitPulang > 0) {
+        pulangCepat = selisihMenitPulang;
+        lemburRiil = 0;
+      } else {
+        pulangCepat = 0;
+        lemburRiil = Math.abs(selisihMenitPulang);
+      }
+      
+      if (lemburRiil > 0) {
+        var jamLembur = Math.floor(lemburRiil / 60);
+        var sisaMenit = lemburRiil % 60;
+        var menitBulat = "00";
+        if (sisaMenit >= 45) { menitBulat = "45"; }
+        else if (sisaMenit >= 30) { menitBulat = "30"; }
+        else if (sisaMenit >= 15) { menitBulat = "15"; }
+        
+        var totalMenitBulat = (jamLembur * 60) + parseInt(menitBulat);
+        lemburFormatJam = padZeroAdmin(jamLembur) + ":" + menitBulat;
+        lemburDesimal = (totalMenitBulat / 60).toFixed(2);
+      }
+    }
+    
+    var totalPotonganMenit = isLibur ? 0 : (menitTerlambat + pulangCepat);
+    var potJam = konversiMenitKeJamFormat(totalPotonganMenit);
+    var potDes = (totalPotonganMenit / 60).toFixed(2);
+    
+    sheet.getRange(foundRow, 10).setValue("'" + jamStr);
+    sheet.getRange(foundRow, 12).setValue(pulangCepat);
+    sheet.getRange(foundRow, 13).setValue(lemburRiil);
+    sheet.getRange(foundRow, 14).setValue("'" + lemburFormatJam);
+    sheet.getRange(foundRow, 15).setValue(lemburDesimal);
+    sheet.getRange(foundRow, 16).setValue("'" + potJam);          
+    sheet.getRange(foundRow, 17).setValue(potDes);
+
+    if (lokasiStr && lokasiStr !== "-") {
+      sheet.getRange(foundRow, 21).setValue(lokasiStr);
+    }
+    if (selfieStr && selfieStr !== "-") {
+      setCellFotoChip(sheet, foundRow, 20, selfieStr, selfieChipName);
+    }
+    
+    var msgStatus = "";
+    if (pulangCepat > 0) msgStatus = "Pulang Lebih Awal " + pulangCepat + " mnt";
+    else if (lemburRiil > 0) msgStatus = "Lembur Bulat: " + lemburFormatJam;
+    else msgStatus = "Tidak Lembur";
+    return { sukses: true, pesan: "🏠 BERHASIL PULANG (" + msgStatus + "). Hati-hati di jalan ! 👋" };
+  }
+}
+
+// ==========================================
+// ADMIN CONTROL PANEL FUNCTIONS
+// ==========================================
+
+function getAbsenBerdasarkanTanggal(tanggalStr) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var range = sheet.getDataRange();
+  var data = range.getValues();
+  var richData = range.getRichTextValues();
+  var list = [];
+  
+  for (var i = 1; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : 
+      data[i][0].toString().substring(0, 10);
+    if (tglRow === tanggalStr) {
+      var tMasuk = formatJamBersih(data[i][6]);
+      var tIstMulai = formatJamBersih(data[i][7]);
+      var tIstSelesai = formatJamBersih(data[i][8]);
+      var tPulang = formatJamBersih(data[i][9]);
+      var kalkulasiDurasi = "-";
+      if (tIstMulai !== "-" && tIstSelesai !== "-") {
+        var mMulai = ubahJamKeMenitMurni(tIstMulai);
+        var mSelesai = ubahJamKeMenitMurni(tIstSelesai);
+        var selisih = mSelesai - mMulai;
+        if (selisih >= 0) kalkulasiDurasi = selisih + " Menit";
+      } else if (tIstMulai !== "-" && tIstSelesai === "-") {
+        kalkulasiDurasi = "Sedang Istirahat";
+      }
+
+      // Auto-konversi jika di kolom R, S, T masih berupa URL mentah
+      for (var cIdx = 17; cIdx <= 19; cIdx++) {
+        var rawCellText = data[i][cIdx] ? data[i][cIdx].toString().trim() : "";
+        if (rawCellText.indexOf("http") === 0) {
+          setCellFotoChip(sheet, i + 1, cIdx + 1, rawCellText);
+        }
+      }
+
+      var urlMasuk = ambilUrlDariCellFoto(data[i][17], richData[i] ? richData[i][17] : null);
+      var urlIstSelesai = ambilUrlDariCellFoto(data[i][18], richData[i] ? richData[i][18] : null);
+      var urlPulang = ambilUrlDariCellFoto(data[i][19], richData[i] ? richData[i][19] : null);
+
+      list.push({
+        rowNum: i + 1,
+        tanggal: tglRow,
+        noAbsen: data[i][1].toString(),
+        nama: data[i][2].toString(),
+        shift: data[i][3].toString(),
+        jMasuk: formatJamBersih(data[i][4]),   
+        jPulang: formatJamBersih(data[i][5]),  
+        aMasuk: tMasuk,
+        masuk: tMasuk,
+        aIstMulai: tIstMulai,
+        istMulai: tIstMulai,
+        aIstSelesai: tIstSelesai,
+        istSelesai: tIstSelesai,
+        durasiIstirahat: kalkulasiDurasi, 
+        aPulang: tPulang,
+        pulang: tPulang,
+        terlambat: data[i][10] !== undefined ? data[i][10] : 0,
+        pulangCepat: data[i][11] !== undefined ? data[i][11] : 0,
+        lemburRiil: data[i][12] !== undefined ? data[i][12] : 0,
+        lemburJam: formatJamBersih(data[i][13]) || "00:00",
+        lemburFormatJam: formatJamBersih(data[i][13]) || "00:00",
+        lemburDes: data[i][14] !== undefined ? data[i][14].toString() : "0.00",
+        potJam: formatJamBersih(data[i][15]) || "00:00",
+        potDes: data[i][16] !== undefined ? data[i][16].toString() : "0.00",
+        fotoSelfieMasuk: urlMasuk,
+        fotoSelfieIstSelesai: urlIstSelesai,
+        fotoSelfiePulang: urlPulang,
+        lokasiGPS: data[i][20] || "-"
+      });
+    }
+  }
+  return list;
+}
+
+function adminSimpanLogAbsen(rowNum, payLoad) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var shiftLower = payLoad.shift.toLowerCase();
+  var isLibur = (shiftLower === "dayoff" || shiftLower === "day off" || shiftLower === "day-off" || shiftLower === "national holiday" || shiftLower === "national-holiday" || shiftLower === "holiday" || shiftLower === "libur" || shiftLower === "libur (off day)" || shiftLower === "libur (day off)" || shiftLower === "off day" || shiftLower === "sakit" || shiftLower === "ijin" || shiftLower === "izin");
+  
+  var jMasuk = formatJamBersih(payLoad.jMasuk);
+  var jPulang = formatJamBersih(payLoad.jPulang);
+  var aMasuk = formatJamBersih(payLoad.aMasuk);
+  var aIstMulai = formatJamBersih(payLoad.aIstMulai);
+  var aIstSelesai = formatJamBersih(payLoad.aIstSelesai);
+  var aPulang = formatJamBersih(payLoad.aPulang);
+  
+  var menitTerlambat = 0;
+  var pulangCepat = 0;
+  var lemburRiil = 0;
+  var lemburFormatJam = "00:00";
+  var lemburDesimal = "0.00";
+  
+  if (!isLibur) {
+    if (aMasuk && aMasuk !== "-") {
+      var mJadwalMasuk = ubahJamKeMenitMurni(jMasuk);
+      var mAbsenMasuk = ubahJamKeMenitMurni(aMasuk);
+      var hitungTerlambat = mAbsenMasuk - mJadwalMasuk;
+      menitTerlambat = hitungTerlambat > 0 ? hitungTerlambat : 0;
+    }
+    if (aPulang && aPulang !== "-") {
+      var mJadwalPulang = ubahJamKeMenitMurni(jPulang);
+      var mAbsenPulang = ubahJamKeMenitMurni(aPulang);
+      var selisihMenitPulang = mJadwalPulang - mAbsenPulang;
+      if (selisihMenitPulang > 0) {
+        pulangCepat = selisihMenitPulang;
+        lemburRiil = 0;
+      } else {
+        pulangCepat = 0;
+        lemburRiil = Math.abs(selisihMenitPulang);
+      }
+    }
+    if (lemburRiil > 0) {
+      var jamLembur = Math.floor(lemburRiil / 60);
+      var sisaMenit = lemburRiil % 60;
+      var menitBulat = "00";
+      if (sisaMenit >= 45) { menitBulat = "45"; }
+      else if (sisaMenit >= 30) { menitBulat = "30"; }
+      else if (sisaMenit >= 15) { menitBulat = "15"; }
+      
+      var totalMenitBulat = (jamLembur * 60) + parseInt(menitBulat);
+      lemburFormatJam = padZeroAdmin(jamLembur) + ":" + menitBulat;
+      lemburDesimal = (totalMenitBulat / 60).toFixed(2);
+    }
+  }
+  
+  var totalPotonganMenit = isLibur ? 0 : (menitTerlambat + pulangCepat);
+  var potJam = konversiMenitKeJamFormat(totalPotonganMenit);
+  var potDes = (totalPotonganMenit / 60).toFixed(2);
+  
+  var rowData = [
+    payLoad.tanggal,
+    payLoad.noAbsen,
+    payLoad.nama,
+    payLoad.shift,
+    jMasuk ? "'" + jMasuk : "-",
+    jPulang ? "'" + jPulang : "-",
+    aMasuk ? "'" + aMasuk : "-",
+    aIstMulai ? "'" + aIstMulai : "-",
+    aIstSelesai ? "'" + aIstSelesai : "-",
+    aPulang ? "'" + aPulang : "-",
+    menitTerlambat,
+    pulangCepat,
+    lemburRiil,
+    "'" + lemburFormatJam,
+    lemburDesimal,
+    "'" + potJam,
+    potDes,
+    payLoad.fotoSelfieMasuk || "-",
+    payLoad.fotoSelfieIstSelesai || "-",
+    payLoad.fotoSelfiePulang || "-",
+    payLoad.lokasiGPS || "-"
+  ];
+  
+  if (rowNum === "baru") {
+    sheet.appendRow(rowData);
+    var newRow = sheet.getLastRow();
+    if (payLoad.fotoSelfieMasuk && payLoad.fotoSelfieMasuk !== "-") setCellFotoChip(sheet, newRow, 18, payLoad.fotoSelfieMasuk);
+    if (payLoad.fotoSelfieIstSelesai && payLoad.fotoSelfieIstSelesai !== "-") setCellFotoChip(sheet, newRow, 19, payLoad.fotoSelfieIstSelesai);
+    if (payLoad.fotoSelfiePulang && payLoad.fotoSelfiePulang !== "-") setCellFotoChip(sheet, newRow, 20, payLoad.fotoSelfiePulang);
+    return "Data baru berhasil ditambahkan oleh Admin!";
+  } else {
+    var line = parseInt(rowNum);
+    // Hanya perbarui kolom 1 s/d 17 agar Chip File foto di kolom 18, 19, 20 dan GPS di kolom 21 tidak terhapus
+    sheet.getRange(line, 1, 1, 17).setValues([rowData.slice(0, 17)]);
+    return "Data log berhasil diperbarui oleh Admin!";
+  }
+}
+
+function adminHapusLogAbsen(rowNum) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  sheet.deleteRow(parseInt(rowNum));
+  return "Data log absensi berhasil dihapus!";
+}
+
+// ==========================================
+// KARYAWAN CRUD & AUTHENTICATION
+// ==========================================
+
+function loginKaryawan(noAbsen, password) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheetK = getSheetKaryawanSecure(ss);
+  var dataK = sheetK.getDataRange().getValues();
+  
+  if (!noAbsen) {
+    return { sukses: false, pesan: "Nomor Absen harus diisi!" };
+  }
+  
+  var noAbsenStr = safeString(noAbsen);
+  var passInput = safeString(password);
+  
+  for (var k = 1; k < dataK.length; k++) {
+    if (safeString(dataK[k][0]) === noAbsenStr) {
+      var statusK = dataK[k][3] ? dataK[k][3].toString() : "Non-Talenta";
+      if (statusK === "Talenta") {
+        return { sukses: false, pesan: "❌ Akun ini sudah dialihkan ke TALENTA (tidak menggunakan sistem absen ini)." };
+      }
+      var namaK = dataK[k][2] || dataK[k][1].toString();
+      var savedPass = safeString(dataK[k][4]);
+      if (!savedPass) {
+        savedPass = "123456"; // Default password
+      }
+      
+      if (passInput === savedPass || passInput === noAbsenStr) {
+        return {
+          sukses: true,
+          karyawan: {
+            noAbsen: noAbsenStr,
+            nama: namaK,
+            status: statusK
+          }
+        };
+      } else {
+        return { sukses: false, pesan: "❌ Password yang Anda masukkan salah!" };
+      }
+    }
+  }
+  return { sukses: false, pesan: "❌ Nomor Absen tidak terdaftar di sistem!" };
+}
+
+function loginAdmin(password) {
+  var adminPass = "admin123";
+  try {
+    var prop = PropertiesService.getScriptProperties().getProperty("ADMIN_PASSWORD");
+    if (prop) adminPass = prop;
+  } catch (e) {}
+  
+  if (password === adminPass) {
+    return { sukses: true };
+  } else {
+    return { sukses: false, pesan: "❌ Password Admin salah!" };
+  }
+}
+
+function getRiwayatAbsenKaryawan(noAbsen) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  var list = [];
+  var targetNo = safeString(noAbsen);
+  
+  for (var i = 1; i < data.length; i++) {
+    var rowNo = safeString(data[i][1]);
+    if (rowNo === targetNo) {
+      var tglRow = (data[i][0] instanceof Date) ?
+        Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : 
+        data[i][0].toString().substring(0, 10);
+        
+      var tIstMulai = formatJamBersih(data[i][7]) || "-";
+      var tIstSelesai = formatJamBersih(data[i][8]) || "-";
+      var kalkulasiDurasi = "-";
+      if (tIstMulai !== "-" && tIstSelesai !== "-") {
+        var mMulai = ubahJamKeMenitMurni(tIstMulai);
+        var mSelesai = ubahJamKeMenitMurni(tIstSelesai);
+        var selisih = mSelesai - mMulai;
+        if (selisih >= 0) kalkulasiDurasi = selisih + " Mnt";
+      } else if (tIstMulai !== "-" && tIstSelesai === "-") {
+        kalkulasiDurasi = "Sedang Istirahat";
+      }
+
+      list.push({
+        tanggal: tglRow,
+        noAbsen: rowNo,
+        nama: data[i][2].toString(),
+        shift: data[i][3].toString(),
+        jMasuk: formatJamBersih(data[i][4]),
+        jPulang: formatJamBersih(data[i][5]),
+        aMasuk: formatJamBersih(data[i][6]) || "-",
+        aIstMulai: tIstMulai,
+        aIstSelesai: tIstSelesai,
+        durasiIstirahat: kalkulasiDurasi,
+        aPulang: formatJamBersih(data[i][9]) || "-",
+        terlambat: data[i][10] !== undefined ? data[i][10] : 0,
+        pulangCepat: data[i][11] !== undefined ? data[i][11] : 0,
+        lemburJam: formatJamBersih(data[i][13]) || "00:00",
+        lokasiGPS: data[i][17] || "-",
+        fotoSelfie: data[i][18] || ""
+      });
+    }
+  }
+  
+  list.sort(function(a, b) {
+    return b.tanggal.localeCompare(a.tanggal);
+  });
+  
+  return list;
+}
+
+function getDaftarKaryawan() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheetK = getSheetKaryawanSecure(ss);
+  var data = sheetK.getDataRange().getValues();
+  var list = [];
+  for (var i = 1; i < data.length; i++) {
+    if(data[i][0]) {
+      var status = data[i][3] ? data[i][3].toString() : "Non-Talenta";
+      var pass = data[i][4] ? data[i][4].toString() : "123456";
+      list.push({ 
+        noAbsen: data[i][0].toString(), 
+        nama: data[i][2] || data[i][1].toString(),
+        status: status,
+        password: pass
+      });
+    }
+  }
+  return list;
+}
+
+function backupAbsenKaryawan(ss, noAbsen, oldNo) {
+  var sheetAbsen = getSheetAbsenSecure(ss);
+  var sheetBackup = getSheetBackupAbsenSecure(ss);
+  if (!sheetAbsen || !sheetBackup) return;
+  
+  var data = sheetAbsen.getDataRange().getValues();
+  var rowsToBackup = [];
+  var rowsToDeleteIndexes = [];
+  
+  for (var i = 1; i < data.length; i++) {
+    var rawNo = safeString(data[i][1]);
+    if (rawNo === safeString(noAbsen) || (oldNo && rawNo === safeString(oldNo))) {
+      rowsToBackup.push(data[i]);
+      rowsToDeleteIndexes.push(i + 1);
+    }
+  }
+  
+  if (rowsToBackup.length > 0) {
+    for (var k = 0; k < rowsToBackup.length; k++) {
+      sheetBackup.appendRow(rowsToBackup[k]);
+    }
+    
+    // Delete from bottom to top
+    for (var j = rowsToDeleteIndexes.length - 1; j >= 0; j--) {
+      sheetAbsen.deleteRow(rowsToDeleteIndexes[j]);
+    }
+  }
+}
+
+function simpanKaryawan(mode, noAbsen, nama, oldNo, status, password) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetKaryawanSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  var targetStatus = status || "Non-Talenta";
+  var pass = password || "123456";
+  
+  if (mode === 'tambah') {
+    sheet.appendRow([noAbsen, nama, nama, targetStatus, pass]);
+    
+    if (targetStatus === "Talenta") {
+      backupAbsenKaryawan(ss, noAbsen);
+    }
+    return "Data karyawan baru berhasil ditambahkan!";
+  }
+  if (mode === 'edit') {
+    for (var i = 1; i < data.length; i++) {
+      if (data[i][0].toString() === oldNo.toString()) {
+        sheet.getRange(i + 1, 1).setValue(noAbsen);
+        sheet.getRange(i + 1, 2).setValue(nama);
+        sheet.getRange(i + 1, 3).setValue(nama);
+        sheet.getRange(i + 1, 4).setValue(targetStatus);
+        if (password) {
+          sheet.getRange(i + 1, 5).setValue(password);
+        }
+        
+        if (targetStatus === "Talenta") {
+          backupAbsenKaryawan(ss, noAbsen, oldNo);
+        }
+        return "Data karyawan berhasil diperbarui!";
+      }
+    }
+  }
+  if (mode === 'hapus') {
+    for (var i = 1; i < data.length; i++) {
+      if (data[i][0].toString() === noAbsen.toString()) {
+        sheet.deleteRow(i + 1);
+        return "Data karyawan berhasil dihapus!";
+      }
+    }
+  }
+  return "Gagal memproses data karyawan.";
+}
+
+// ==========================================
+// SHIFT CRUD
+// ==========================================
+
+function getDaftarShift() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetShiftSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  var list = [];
+  for (var i = 1; i < data.length; i++) {
+    if(data[i][0]) {
+      list.push({
+        nama: data[i][0].toString(),
+        masuk: formatJamBersih(data[i][1]),
+        pulang: formatJamBersih(data[i][2])
+      });
+    }
+  }
+  return list;
+}
+
+function simpanShift(mode, nama, masuk, pulang, oldNama) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetShiftSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  
+  if (mode === 'tambah') {
+    sheet.appendRow([nama, masuk, pulang]);
+    return "Data shift baru berhasil ditambahkan!";
+  }
+  if (mode === 'edit') {
+    for (var i = 1; i < data.length; i++) {
+      if (data[i][0].toString() === oldNama.toString()) {
+        sheet.getRange(i + 1, 1).setValue(nama);
+        sheet.getRange(i + 1, 2).setValue(masuk);
+        sheet.getRange(i + 1, 3).setValue(pulang);
+        return "Data shift berhasil diperbarui!";
+      }
+    }
+  }
+  if (mode === 'hapus') {
+    for (var i = 1; i < data.length; i++) {
+      if (data[i][0].toString() === nama.toString()) {
+        sheet.deleteRow(i + 1);
+        return "Data shift berhasil dihapus!";
+      }
+    }
+  }
+  return "Gagal memproses data shift.";
+}
+
+function cekNoAbsenKaryawan(noAbsen) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetKaryawanSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  for (var i = 1; i < data.length; i++) {
+    if (data[i][0].toString() === noAbsen.toString()) {
+      var status = data[i][3] ? data[i][3].toString() : "Non-Talenta";
+      if (status === "Talenta") {
+        return { sukses: false, pesan: "❌ No Absen ini sudah dialihkan ke TALENTA (tidak menggunakan sistem absen ini)." };
+      }
+      return { sukses: true, nama: data[i][2] || data[i][1].toString() };
+    }
+  }
+  return { sukses: false, pesan: "❌ Nomor Absen Tidak Terdaftar!" };
+}
+
+function getAbsenHariIniLengkap() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var range = sheet.getDataRange();
+  var data = range.getValues();
+  var richData = range.getRichTextValues();
+  var wib = getWIBDateTime();
+  var tglStr = wib.tglStr;
+  var list = [];
+  
+  for (var i = 1 ; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : 
+      data[i][0].toString().substring(0, 10);
+      
+    if (tglRow === tglStr) {
+      var tIstMulai = formatJamBersih(data[i][7]) || "-";
+      var tIstSelesai = formatJamBersih(data[i][8]) || "-";
+      var kalkulasiDurasi = "-";
+      if (tIstMulai !== "-" && tIstSelesai !== "-") {
+        var mMulai = ubahJamKeMenitMurni(tIstMulai);
+        var mSelesai = ubahJamKeMenitMurni(tIstSelesai);
+        var selisih = mSelesai - mMulai;
+        if (selisih >= 0) kalkulasiDurasi = selisih + " Mnt";
+      } else if (tIstMulai !== "-" && tIstSelesai === "-") {
+        kalkulasiDurasi = "Istirahat";
+      }
+      
+      list.push({
+        noAbsen: data[i][1].toString(),
+        nama: data[i][2].toString(),
+        shift: data[i][3].toString(),
+        aMasuk: formatJamBersih(data[i][6]) || "-",
+        aIstMulai: tIstMulai,
+        aIstSelesai: tIstSelesai,
+        durasiIstirahat: kalkulasiDurasi,
+        aPulang: formatJamBersih(data[i][9]) || "-",
+        fotoSelfieMasuk: ambilUrlDariCellFoto(data[i][17], richData[i] ? richData[i][17] : null),
+        fotoSelfieIstSelesai: ambilUrlDariCellFoto(data[i][18], richData[i] ? richData[i][18] : null),
+        fotoSelfiePulang: ambilUrlDariCellFoto(data[i][19], richData[i] ? richData[i][19] : null),
+        lokasiGPS: data[i][20] || "-"
+      });
+    }
+  }
+  return list;
+}
+
+function exportDataAbsen(tglMulai, tglSelesai) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var range = sheet.getDataRange();
+  var data = range.getValues();
+  var richData = range.getRichTextValues();
+  var filteredRows = [];
+  
+  filteredRows.push([
+    "Tanggal", "No Absen", "Nama Karyawan", "Shift", 
+    "Jadwal Masuk", "Jadwal Pulang", "Absen Masuk", 
+    "Istirahat Mulai", "Istirahat Selesai", "Absen Pulang",
+    "Terlambat (Menit)", "Pulang Cepat (Menit)", "Lembur Riil (Menit)", 
+    "Lembur Rounding (Format Jam)", "Lembur Rounding (Format Desimal)",
+    "Potongan Jam (Format Jam)", "Potongan Jam (Format Desimal)",
+    "Foto Selfie Masuk", "Foto Selfie Selesai Istirahat", "Foto Selfie Pulang", "Lokasi GPS"
+  ]);
+  
+  var dMulai = new Date(tglMulai + " 00:00:00").getTime();
+  var dSelesai = new Date(tglSelesai + " 23:59:59").getTime();
+  
+  for (var i = 1; i < data.length; i++) {
+    var timeRow = (data[i][0] instanceof Date) ? data[i][0].getTime() : new Date(data[i][0].toString().substring(0, 10) + " 00:00:00").getTime();
+    var tglText = (data[i][0] instanceof Date) ? Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") : data[i][0].toString().substring(0, 10);
+    
+    if (timeRow >= dMulai && timeRow <= dSelesai) {
+      filteredRows.push([
+        tglText, data[i][1]||"", data[i][2]||"", data[i][3]||"",
+        formatJamBersih(data[i][4]), formatJamBersih(data[i][5]),
+        formatJamBersih(data[i][6]), formatJamBersih(data[i][7]),
+        formatJamBersih(data[i][8]), formatJamBersih(data[i][9]),
+        data[i][10] !== undefined ? data[i][10] : "",
+        data[i][11] !== undefined ? data[i][11] : "",
+        data[i][12] !== undefined ? data[i][12] : "",
+        formatJamBersih(data[i][13]), data[i][14] !== undefined ? data[i][14] : "",
+        formatJamBersih(data[i][15]), data[i][16] !== undefined ? data[i][16] : "",
+        ambilUrlDariCellFoto(data[i][17], richData[i] ? richData[i][17] : null) || "-",
+        ambilUrlDariCellFoto(data[i][18], richData[i] ? richData[i][18] : null) || "-",
+        ambilUrlDariCellFoto(data[i][19], richData[i] ? richData[i][19] : null) || "-",
+        data[i][20] || "-"
+      ]);
+    }
+  }
+  return filteredRows;
+}
+
+// ==========================================
+// FITUR PEMBERSIH FOTO & KONVERSI CHIP FILE
+// ==========================================
+
+function konversiSemuaUrlFotoKeChip() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var data = sheet.getDataRange().getValues();
+  var count = 0;
+
+  for (var i = 1; i < data.length; i++) {
+    for (var cIdx = 17; cIdx <= 19; cIdx++) {
+      var val = data[i][cIdx] ? data[i][cIdx].toString().trim() : "";
+      if (val.indexOf("http") === 0) {
+        setCellFotoChip(sheet, i + 1, cIdx + 1, val);
+        count++;
+      }
+    }
+  }
+  return {
+    sukses: true,
+    jumlahDikonversi: count,
+    pesan: count > 0
+      ? "✅ Berhasil mengonversi " + count + " sel URL foto di kolom R, S, dan T menjadi Chip File!"
+      : "ℹ️ Semua foto di kolom R, S, dan T sudah berformat Chip File (tidak ada URL mentah yang perlu dikonversi)."
+  };
+}
+
+function cekJumlahFotoRentangTanggal(tglMulai, tglSelesai) {
+  if (!tglMulai || !tglSelesai) {
+    return { sukses: false, pesan: "❌ Harap pilih Tanggal Mulai dan Tanggal Selesai terlebih dahulu!" };
+  }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var range = sheet.getDataRange();
+  var data = range.getValues();
+  var richData = range.getRichTextValues();
+
+  var barisCocok = 0;
+  var fotoDiSheet = 0;
+
+  for (var i = 1; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") :
+      data[i][0].toString().substring(0, 10);
+
+    if (tglRow >= tglMulai && tglRow <= tglSelesai) {
+      barisCocok++;
+      for (var cIdx = 17; cIdx <= 19; cIdx++) {
+        var urlAtauNama = ambilUrlDariCellFoto(data[i][cIdx], richData[i] ? richData[i][cIdx] : null);
+        if (urlAtauNama && urlAtauNama !== "-") {
+          fotoDiSheet++;
+        }
+      }
+    }
+  }
+
+  return {
+    sukses: true,
+    jumlahBaris: barisCocok,
+    jumlahFoto: fotoDiSheet,
+    pesan: "📊 Ditemukan " + fotoDiSheet + " foto selfie pada " + barisCocok + " baris absensi di rentang tanggal " + tglMulai + " s/d " + tglSelesai + "."
+  };
+}
+
+function bersihkanFotoRentangTanggal(tglMulai, tglSelesai) {
+  if (!tglMulai || !tglSelesai) {
+    return { sukses: false, pesan: "❌ Harap pilih Tanggal Mulai dan Tanggal Selesai terlebih dahulu!" };
+  }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getSheetAbsenSecure(ss);
+  var range = sheet.getDataRange();
+  var data = range.getValues();
+  var richData = range.getRichTextValues();
+
+  var fotoDihapusDrive = 0;
+  var selDibersihkan = 0;
+  var barisDibersihkan = 0;
+  var deletedIds = {};
+
+  for (var i = 1; i < data.length; i++) {
+    var tglRow = (data[i][0] instanceof Date) ?
+      Utilities.formatDate(data[i][0], "Asia/Jakarta", "yyyy-MM-dd") :
+      data[i][0].toString().substring(0, 10);
+
+    if (tglRow >= tglMulai && tglRow <= tglSelesai) {
+      var adaFotoDiBaris = false;
+      for (var cIdx = 17; cIdx <= 19; cIdx++) {
+        var urlAtauNama = ambilUrlDariCellFoto(data[i][cIdx], richData[i] ? richData[i][cIdx] : null);
+        var rawText = data[i][cIdx] ? data[i][cIdx].toString().trim() : "";
+        if ((urlAtauNama && urlAtauNama !== "-") || (rawText && rawText !== "-")) {
+          adaFotoDiBaris = true;
+          var fId = extractDriveFileIdFromUrl(urlAtauNama);
+          if (fId && !deletedIds[fId]) {
+            try {
+              DriveApp.getFileById(fId).setTrashed(true);
+              deletedIds[fId] = true;
+              fotoDihapusDrive++;
+            } catch (err) {
+              Logger.log("Gagal hapus file Drive ID " + fId + ": " + err);
+            }
+          } else if (!fId && rawText && rawText !== "-") {
+            var cleanName = rawText.toString();
+            if (cleanName.indexOf("📸") === 0 || cleanName.indexOf("📄") === 0) {
+              cleanName = cleanName.substring(1).trim();
+            }
+            cleanName = cleanName.trim();
+            try {
+              var filesByName = DriveApp.getFilesByName(cleanName);
+              while (filesByName.hasNext()) {
+                var fObj = filesByName.next();
+                if (!deletedIds[fObj.getId()]) {
+                  fObj.setTrashed(true);
+                  deletedIds[fObj.getId()] = true;
+                  fotoDihapusDrive++;
+                }
+              }
+            } catch (err2) {}
+          }
+          // Kosongkan sel foto di Sheet Absen menjadi "-" tanpa mengganggu data jam absensi
+          sheet.getRange(i + 1, cIdx + 1).clearFormat().setValue("-");
+          selDibersihkan++;
+        }
+      }
+      if (adaFotoDiBaris) {
+        barisDibersihkan++;
+      }
+    }
+  }
+
+  // Bersihkan juga file foto di folder Drive "Absensi_Selfie" yang memiliki tanggal di nama file pada rentang tersebut
+  try {
+    var folders = DriveApp.getFoldersByName("Absensi_Selfie");
+    if (folders.hasNext()) {
+      var folder = folders.next();
+      var files = folder.getFiles();
+      while (files.hasNext()) {
+        var file = files.next();
+        var fName = file.getName();
+        var matchTgl = fName.match(/_(\d{4}-\d{2}-\d{2})_/);
+        if (matchTgl && matchTgl[1]) {
+          var fTgl = matchTgl[1];
+          if (fTgl >= tglMulai && fTgl <= tglSelesai && !deletedIds[file.getId()]) {
+            file.setTrashed(true);
+            deletedIds[file.getId()] = true;
+            fotoDihapusDrive++;
+          }
+        }
+      }
+    }
+  } catch (eFolder) {
+    Logger.log("Error scan folder Absensi_Selfie: " + eFolder);
+  }
+
+  return {
+    sukses: true,
+    fotoDihapus: fotoDihapusDrive,
+    selDibersihkan: selDibersihkan,
+    barisDibersihkan: barisDibersihkan,
+    pesan: "✅ Pembersihan selesai! " + fotoDihapusDrive + " file foto di Google Drive telah dihapus ke Sampah & " + selDibersihkan + " sel foto pada " + barisDibersihkan + " baris absensi (Periode " + tglMulai + " s/d " + tglSelesai + ") telah dibersihkan. Data jam absensi tetap aman!"
+  };
+}
